@@ -227,6 +227,7 @@ class EegWindow(QtWidgets.QMainWindow):
         self._play_active = False
         self._full_session_corrected = False
         self._export_was_ready = False
+        self._spectra_window = None
         self._stream: RasrStream | None = None
         self._reveal_start: int | None = None
         self._play_phase = "calibrate"
@@ -365,6 +366,14 @@ class EegWindow(QtWidgets.QMainWindow):
         )
         self.export_button.clicked.connect(self._on_export_corrected)
         toolbar.addWidget(self.export_button)
+
+        self.spectra_button = QtWidgets.QPushButton("Spectra")
+        self.spectra_button.setToolTip(
+            "Open compressed and density spectral arrays for one channel. "
+            "The newest epoch is at the bottom."
+        )
+        self.spectra_button.clicked.connect(self._open_spectra)
+        toolbar.addWidget(self.spectra_button)
 
         self.raw_key = QtWidgets.QLabel("  raw")
         self.raw_key.setStyleSheet("color: black; font-weight: 600;")
@@ -766,6 +775,7 @@ class EegWindow(QtWidgets.QMainWindow):
         self._export_was_ready = self._full_session_corrected
         self._full_session_corrected = False
         self._set_run_controls(False)
+        self._notify_spectra()
         self.rasr_state.setText("rASR running...")
         progress = QtWidgets.QProgressDialog(
             "Running rASR on the whole recording...",
@@ -826,6 +836,7 @@ class EegWindow(QtWidgets.QMainWindow):
         self.rasr_state.setText(f"rASR cutoff {cutoff:.1f}  ·  cal {cal_start}–{cal_end} s")
         self._drawn = False
         self._redraw()
+        self._notify_spectra()
 
     def _start_iterative(self) -> None:
         cal_start = int(self.cal_start.value())
@@ -859,6 +870,7 @@ class EegWindow(QtWidgets.QMainWindow):
         self._play_index = 0
         self.corrected = stream.corrected
         self._full_session_corrected = False
+        self._notify_spectra()
         self._reveal_start = shown_from
         self._reveal_end = shown_from
         self._applied_cutoff = float(self.cutoff_box.value())
@@ -962,6 +974,7 @@ class EegWindow(QtWidgets.QMainWindow):
             self.corrected_curve.show()
         self._drawn = False
         self._redraw()
+        self._notify_spectra()
 
     def _on_rasr_failed(self, message: str) -> None:
         QtWidgets.QMessageBox.critical(self, "rASR", message)
@@ -983,12 +996,31 @@ class EegWindow(QtWidgets.QMainWindow):
             self._full_session_corrected = self._export_was_ready
             self.export_button.setEnabled(self._full_session_corrected)
             self.rasr_state.setText(self._rasr_banner_before)
+            self._notify_spectra()
 
     def _cancel_rasr(self) -> None:
         if self._rasr_thread is not None:
             self._rasr_thread.cancel()
 
+    def _open_spectra(self) -> None:
+        from eeg.spectra_window import SpectraWindow
+
+        if self._spectra_window is None:
+            self._spectra_window = SpectraWindow(self)
+        self._spectra_window.note_source_changed()
+        self._spectra_window.show()
+        self._spectra_window.raise_()
+        self._spectra_window.activateWindow()
+
+    def _notify_spectra(self) -> None:
+        window = self._spectra_window
+        if window is not None:
+            window.note_source_changed()
+
     def closeEvent(self, event) -> None:
+        if self._spectra_window is not None:
+            self._spectra_window.close()
+            self._spectra_window = None
         self._stop_playback(finished=False)
         thread = self._rasr_thread
         if thread is not None and thread.isRunning():
