@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-DATA_DIR = Path(r"E:\Neurotech\EEG_21CH_NEW")
+DATA_DIR = Path(r"E:\Neurotech\EEG_21CH_LONG")
 CORRECTED_DIR = DATA_DIR / "CorrectedEEG"
 SAMPLE_RATE_HZ = 500.0
 

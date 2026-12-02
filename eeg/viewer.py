@@ -228,6 +228,7 @@ class EegWindow(QtWidgets.QMainWindow):
         self._full_session_corrected = False
         self._export_was_ready = False
         self._spectra_window = None
+        self._aeeg_window = None
         self._stream: RasrStream | None = None
         self._reveal_start: int | None = None
         self._play_phase = "calibrate"
@@ -374,6 +375,14 @@ class EegWindow(QtWidgets.QMainWindow):
         )
         self.spectra_button.clicked.connect(self._open_spectra)
         toolbar.addWidget(self.spectra_button)
+
+        self.aeeg_button = QtWidgets.QPushButton("aEEG")
+        self.aeeg_button.setToolTip(
+            "Open the amplitude-integrated EEG and the envelope. "
+            "The newest sample is at the right."
+        )
+        self.aeeg_button.clicked.connect(self._open_aeeg)
+        toolbar.addWidget(self.aeeg_button)
 
         self.raw_key = QtWidgets.QLabel("  raw")
         self.raw_key.setStyleSheet("color: black; font-weight: 600;")
@@ -1012,15 +1021,29 @@ class EegWindow(QtWidgets.QMainWindow):
         self._spectra_window.raise_()
         self._spectra_window.activateWindow()
 
+    def _open_aeeg(self) -> None:
+        from eeg.aeeg_window import AeegWindow
+
+        if self._aeeg_window is None:
+            self._aeeg_window = AeegWindow(self)
+        self._aeeg_window.note_source_changed()
+        self._aeeg_window.show()
+        self._aeeg_window.raise_()
+        self._aeeg_window.activateWindow()
+
     def _notify_spectra(self) -> None:
-        window = self._spectra_window
-        if window is not None:
-            window.note_source_changed()
+        if self._spectra_window is not None:
+            self._spectra_window.note_source_changed()
+        if self._aeeg_window is not None:
+            self._aeeg_window.note_source_changed()
 
     def closeEvent(self, event) -> None:
         if self._spectra_window is not None:
             self._spectra_window.close()
             self._spectra_window = None
+        if self._aeeg_window is not None:
+            self._aeeg_window.close()
+            self._aeeg_window = None
         self._stop_playback(finished=False)
         thread = self._rasr_thread
         if thread is not None and thread.isRunning():
