@@ -32,9 +32,11 @@ from eeg.config import (
 from eeg.io import Recording, load_recording, save_corrected_volts
 from eeg.rasr import RasrStream, apply_rasr
 
-RAW_COLOR = (0, 0, 0)
-RAW_COLOR_UNDER = (128, 128, 128)
+PLOT_BACKGROUND = "#2d2d2d"
+RAW_COLOR = (228, 228, 228)
+RAW_COLOR_UNDER = (150, 150, 150)
 CORRECTED_COLOR = (0, 190, 0)
+_ART_STEP_S = 1.2
 
 pg.setConfigOptions(antialias=True, background="#ffffff", foreground="#1a1a1a")
 
@@ -154,6 +156,54 @@ class _WheelEater(QtCore.QObject):
             event.ignore()
             return True
         return False
+
+
+class _ColoredTraces(pg.GraphicsObject):
+    """All colored channels in one paint. Separate curves were too slow to animate."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._paths: list[QtGui.QPainterPath] = []
+        self._pens: list[QtGui.QPen] = []
+        self._bounds = QtCore.QRectF()
+
+    def boundingRect(self) -> QtCore.QRectF:
+        return self._bounds
+
+    def set_traces(self, time: np.ndarray, series: np.ndarray, pens: list[QtGui.QPen]) -> None:
+        paths: list[QtGui.QPainterPath] = []
+        for index in range(series.shape[0]):
+            x = time if time.ndim == 1 else time[index]
+            paths.append(
+                pg.functions.arrayToQPath(
+                    np.ascontiguousarray(x, dtype=np.float64),
+                    np.ascontiguousarray(series[index], dtype=np.float64),
+                    connect="all",
+                    finiteCheck=False,
+                )
+            )
+        xmin = float(np.min(time))
+        xmax = float(np.max(time))
+        ymin = float(np.min(series))
+        ymax = float(np.max(series))
+        self.prepareGeometryChange()
+        self._paths = paths
+        self._pens = pens
+        self._bounds = QtCore.QRectF(xmin, ymin - 1.0, max(xmax - xmin, 1e-6), max(ymax - ymin, 1e-6) + 2.0)
+        self.update()
+
+    def clear(self) -> None:
+        self.prepareGeometryChange()
+        self._paths = []
+        self._pens = []
+        self._bounds = QtCore.QRectF()
+        self.update()
+
+    def paint(self, painter, option, widget) -> None:
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, False)
+        for path, pen in zip(self._paths, self._pens):
+            painter.setPen(pen)
+            painter.drawPath(path)
 
 
 class EegPlot(pg.PlotWidget):
@@ -384,8 +434,23 @@ class EegWindow(QtWidgets.QMainWindow):
         self.aeeg_button.clicked.connect(self._open_aeeg)
         toolbar.addWidget(self.aeeg_button)
 
+        self.artistic_box = QtWidgets.QCheckBox("Artistic")
+        self.artistic_box.setToolTip(
+            "Give each channel an unrelated color. Colors then travel downward, so each trace takes the color of the one above it. During iterative rASR, only the corrected signal left of the cursor is colored."
+        )
+        self.artistic_box.toggled.connect(self._on_artistic_toggled)
+        toolbar.addWidget(self.artistic_box)
+
+        self.wave_box = QtWidgets.QCheckBox("Color wave")
+        self.wave_box.setToolTip(
+            "Color neighboring traces in hue order and let that sequence travel downward. "
+            "During iterative rASR, only the corrected signal left of the cursor is colored."
+        )
+        self.wave_box.toggled.connect(self._on_wave_toggled)
+        toolbar.addWidget(self.wave_box)
+
         self.raw_key = QtWidgets.QLabel("  raw")
-        self.raw_key.setStyleSheet("color: black; font-weight: 600;")
+        self.raw_key.setStyleSheet("color: #e4e4e4; font-weight: 600;")
         self.raw_key.setToolTip("Band-passed signal, before rASR")
         toolbar.addWidget(self.raw_key)
         corrected_key = QtWidgets.QLabel("  rASR")
@@ -420,8 +485,14 @@ class EegWindow(QtWidgets.QMainWindow):
         layout.setSpacing(4)
 
         self.plot = EegPlot(self)
+        self.plot.setBackground(PLOT_BACKGROUND)
         self.plot.setLabel("bottom", "Time (min:sec)")
         self.plot.showGrid(x=True, y=False, alpha=0.15)
+        axis_pen = pg.mkPen("#c8c8c8")
+        for axis_name in ("left", "bottom"):
+            axis = self.plot.getAxis(axis_name)
+            axis.setPen(axis_pen)
+            axis.setTextPen(pg.mkPen("#e4e4e4"))
         self.view = self.plot.getViewBox()
         self.view.disableAutoRange()
         self.view.setMouseEnabled(x=False, y=False)
@@ -435,7 +506,7 @@ class EegWindow(QtWidgets.QMainWindow):
         left.setTickFont(font)
         self.plot.getAxis("bottom").setTickFont(font)
 
-        grid_pen = pg.mkPen(color=(230, 230, 230), width=1)
+        grid_pen = pg.mkPen(color=(78, 78, 78), width=1)
         for offset in self.offsets:
             line = pg.InfiniteLine(pos=float(offset), angle=0, pen=grid_pen, movable=False)
             line.setZValue(0)
@@ -446,12 +517,31 @@ class EegWindow(QtWidgets.QMainWindow):
         self.raw_curve = self._make_trace(RAW_COLOR, 1.0, 2)
         self.corrected_curve = self._make_trace(CORRECTED_COLOR, 1.0, 3)
         self.corrected_curve.hide()
+        self._artistic = False
+        self._color_wave = False
+        self._art_phase = 0.0
+        ordered = np.linspace(0.0, 360.0, self.n_channels, endpoint=False)
+        shuffled = ordered.copy()
+        np.random.default_rng().shuffle(shuffled)
+        self._wave_hues = ordered
+        self._art_hues = shuffled
+        self._art_raw = [self._make_trace(RAW_COLOR, 1.0, 2, smooth=True) for _ in range(self.n_channels)]
+        self._art_corrected = [self._make_trace(CORRECTED_COLOR, 1.0, 3, smooth=True) for _ in range(self.n_channels)]
+        for curve in self._art_raw + self._art_corrected:
+            curve.hide()
+        self._art_timer = QtCore.QTimer(self)
+        self._art_timer.setInterval(40)
+        self._art_timer.timeout.connect(self._advance_artistic)
+        self._colored = _ColoredTraces()
+        self._colored.setZValue(3)
+        self.plot.addItem(self._colored)
+        self._colored.hide()
         self.window_band = self._make_band((230, 150, 20, 55), (200, 120, 0, 200))
         self.step_band = self._make_band((0, 170, 0, 75), (0, 140, 0, 210))
 
-        self.scale_line = self.plot.plot(pen=pg.mkPen(color=(10, 10, 10), width=2))
+        self.scale_line = self.plot.plot(pen=pg.mkPen(color=(228, 228, 228), width=2))
         self.scale_line.setZValue(4)
-        self.scale_text = pg.TextItem(anchor=(1.0, 0.5), color="#111111")
+        self.scale_text = pg.TextItem(anchor=(1.0, 0.5), color="#e4e4e4")
         self.scale_text.setFont(QtGui.QFont("Segoe UI", 8))
         self.scale_text.setZValue(4)
         self.plot.addItem(self.scale_text)
@@ -522,7 +612,9 @@ class EegWindow(QtWidgets.QMainWindow):
             self.scroll.blockSignals(True)
             self.scroll.setValue(sample)
             self.scroll.blockSignals(False)
-        if changed or not self._drawn:
+        # While iterations run, the cursor advances even when the page is already
+        # at the edge, so the corrected colors still have to be drawn.
+        if changed or not self._drawn or self._play_active:
             self._redraw()
 
     def scroll_by(self, samples: int) -> None:
@@ -598,23 +690,90 @@ class EegWindow(QtWidgets.QMainWindow):
         if pixels < 80:
             pixels = 800
         point_target = min(DISPLAY_POINTS, pixels * 2)
-        self._draw_layer(self.raw_curve, "raw", self.data, i0, i1, scale, clip_lo, clip_hi, False, point_target, None)
-        if self.corrected is not None and self.corrected_curve.isVisible():
-            self._draw_layer(
-                self.corrected_curve,
-                "corrected",
-                self.corrected,
-                i0,
-                i1,
-                scale,
-                clip_lo,
-                clip_hi,
-                True,
-                point_target,
-                self._reveal_end,
-                self._reveal_start,
+        show_corrected = self.corrected is not None and (
+            self.corrected_curve.isVisible()
+            or any(curve.isVisible() for curve in self._art_corrected)
+            or self._reveal_end is not None
+        )
+        # While iterations are revealing a cursor, color only the corrected
+        # stretch to its left. The uncorrected signal keeps its usual color.
+        color_corrected_only = self._artistic and self._reveal_end is not None
+        if not color_corrected_only:
+            self._colored.hide()
+        if self._artistic and not color_corrected_only:
+            self.raw_curve.hide()
+            self.corrected_curve.hide()
+            self._draw_channels(
+                self._art_raw, self.data, i0, i1, scale, clip_lo, clip_hi, False, point_target, None, None
             )
-            self.corrected_curve.show()
+            if show_corrected:
+                self._draw_channels(
+                    self._art_corrected,
+                    self.corrected,
+                    i0,
+                    i1,
+                    scale,
+                    clip_lo,
+                    clip_hi,
+                    True,
+                    point_target,
+                    self._reveal_end,
+                    self._reveal_start,
+                )
+            else:
+                for curve in self._art_corrected:
+                    curve.hide()
+            self._apply_artistic_pens()
+        elif color_corrected_only:
+            for curve in self._art_raw + self._art_corrected:
+                curve.hide()
+            self.raw_curve.show()
+            self.corrected_curve.hide()
+            self._draw_layer(self.raw_curve, "raw", self.data, i0, i1, scale, clip_lo, clip_hi, False, point_target, None)
+            if show_corrected:
+                prepared = self._prepare_page(
+                    self.corrected,
+                    i0,
+                    i1,
+                    scale,
+                    clip_lo,
+                    clip_hi,
+                    True,
+                    point_target,
+                    self._reveal_end,
+                    self._reveal_start,
+                )
+            else:
+                prepared = None
+            if prepared is None:
+                self._colored.clear()
+                self._colored.hide()
+            else:
+                time, series = prepared
+                pens = [self._artistic_pen(i, bright=True, smooth=False) for i in range(series.shape[0])]
+                self._colored.set_traces(time, series, pens)
+                self._colored.show()
+        else:
+            for curve in self._art_raw + self._art_corrected:
+                curve.hide()
+            self.raw_curve.show()
+            self._draw_layer(self.raw_curve, "raw", self.data, i0, i1, scale, clip_lo, clip_hi, False, point_target, None)
+            if show_corrected:
+                self._draw_layer(
+                    self.corrected_curve,
+                    "corrected",
+                    self.corrected,
+                    i0,
+                    i1,
+                    scale,
+                    clip_lo,
+                    clip_hi,
+                    True,
+                    point_target,
+                    self._reveal_end,
+                    self._reveal_start,
+                )
+                self.corrected_curve.show()
 
         t0 = i0 / self.fs
         t1 = (i0 + self.win_samples) / self.fs
@@ -644,14 +803,22 @@ class EegWindow(QtWidgets.QMainWindow):
         self.position_box.blockSignals(False)
         self._drawn = True
 
-    def _make_trace(self, color: tuple[int, int, int], width: float, z: int):
-        curve = self.plot.plot(pen=pg.mkPen(color=color, width=width), connect="finite")
+    def _make_trace(self, color: tuple[int, int, int], width: float, z: int, *, smooth: bool = False):
+        curve = self.plot.plot(pen=self._trace_pen(color, width, smooth), connect="finite")
         curve.setZValue(z)
-        # Segmented lines without antialiasing are what keeps a full page of
-        # 21 traces responsive. Smoothing every sample was the scroll cost.
-        curve.opts["antialias"] = False
-        curve.curve.setSegmentedLineMode("on")
+        # Clinical scrolling stays on segmented lines. Colored animation uses
+        # one antialiased stroke so the moving colors stay clear.
+        curve.opts["antialias"] = smooth
+        curve.curve.setSegmentedLineMode("off" if smooth else "on")
         return curve
+
+    @staticmethod
+    def _trace_pen(color, width: float, smooth: bool) -> QtGui.QPen:
+        pen = pg.mkPen(color=color, width=1.2 if smooth else width)
+        if smooth:
+            pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
+        return pen
 
     def _make_band(self, fill: tuple[int, int, int, int], edge: tuple[int, int, int, int]):
         band = pg.LinearRegionItem(
@@ -684,6 +851,57 @@ class EegWindow(QtWidgets.QMainWindow):
         reveal_end: int | None,
         reveal_start: int | None = None,
     ) -> None:
+        prepared = self._prepare_page(
+            values, i0, i1, scale, clip_lo, clip_hi, replace_zeros, point_target, reveal_end, reveal_start
+        )
+        if prepared is None:
+            curve.setData([], [])
+            return
+        time, series = prepared
+        packed_x, packed_y = self._pack_channels(name, time, series)
+        curve.setData(packed_x, packed_y, connect="finite")
+
+    def _draw_channels(
+        self,
+        curves,
+        values: np.ndarray,
+        i0: int,
+        i1: int,
+        scale,
+        clip_lo,
+        clip_hi,
+        replace_zeros: bool,
+        point_target: int,
+        reveal_end: int | None,
+        reveal_start: int | None,
+    ) -> None:
+        prepared = self._prepare_page(
+            values, i0, i1, scale, clip_lo, clip_hi, replace_zeros, point_target, reveal_end, reveal_start
+        )
+        if prepared is None:
+            for curve in curves:
+                curve.setData([], [])
+                curve.hide()
+            return
+        time, series = prepared
+        for index, curve in enumerate(curves):
+            x = time if time.ndim == 1 else time[index]
+            curve.setData(x, series[index])
+            curve.show()
+
+    def _prepare_page(
+        self,
+        values: np.ndarray,
+        i0: int,
+        i1: int,
+        scale,
+        clip_lo,
+        clip_hi,
+        replace_zeros: bool,
+        point_target: int,
+        reveal_end: int | None,
+        reveal_start: int | None,
+    ):
         block = values[:, i0:i1]
         if replace_zeros:
             block = self._fill_calibration_gap(block, i0)
@@ -691,15 +909,74 @@ class EegWindow(QtWidgets.QMainWindow):
             lo = 0 if reveal_start is None else max(0, int(reveal_start) - i0)
             hi = min(block.shape[1], int(reveal_end) - i0)
             if hi <= lo:
-                curve.setData([], [])
-                return
+                return None
             if lo > 0 or hi < block.shape[1]:
                 block = block[:, lo:hi]
                 i0 = i0 + lo
         drawn = np.clip(block * (np.float32(1.0) / scale) + self.offsets[:, None], clip_lo, clip_hi)
-        time, series = _envelope_channels(i0, drawn, self.fs, point_target)
-        packed_x, packed_y = self._pack_channels(name, time, series)
-        curve.setData(packed_x, packed_y, connect="finite")
+        return _envelope_channels(i0, drawn, self.fs, point_target)
+
+    def _on_artistic_toggled(self, checked: bool) -> None:
+        if checked:
+            self._set_checked(self.wave_box, False)
+        self._apply_color_mode()
+
+    def _on_wave_toggled(self, checked: bool) -> None:
+        if checked:
+            self._set_checked(self.artistic_box, False)
+        self._apply_color_mode()
+
+    @staticmethod
+    def _set_checked(box: QtWidgets.QCheckBox, checked: bool) -> None:
+        if box.isChecked() == checked:
+            return
+        box.blockSignals(True)
+        box.setChecked(checked)
+        box.blockSignals(False)
+
+    def _apply_color_mode(self) -> None:
+        self._color_wave = self.wave_box.isChecked()
+        self._artistic = self.artistic_box.isChecked() or self._color_wave
+        self._sync_art_timer()
+        self._redraw()
+
+    def _sync_art_timer(self) -> None:
+        # Playback already repaints every step, so a second color timer only stacks paints.
+        if self._artistic and not self._play_active:
+            self._art_timer.start()
+        else:
+            self._art_timer.stop()
+
+    def _advance_artistic(self) -> None:
+        if not self._artistic:
+            return
+        self._art_phase = (self._art_phase + self._art_timer.interval() / 1000.0 / _ART_STEP_S) % self.n_channels
+        self._apply_artistic_pens()
+
+    def _apply_artistic_pens(self) -> None:
+        corrected_on = self.corrected is not None and any(curve.isVisible() for curve in self._art_corrected)
+        for index, curve in enumerate(self._art_raw):
+            curve.setPen(self._artistic_pen(index, bright=not corrected_on))
+        if corrected_on:
+            for index, curve in enumerate(self._art_corrected):
+                curve.setPen(self._artistic_pen(index, bright=True))
+
+    def _artistic_pen(self, index: int, *, bright: bool, smooth: bool = True) -> QtGui.QPen:
+        # Phase hands each color to the trace below. Artistic hues are shuffled;
+        # color wave keeps them in order, so neighbors stay a smooth sequence.
+        hues = self._wave_hues if self._color_wave else self._art_hues
+        n = self.n_channels
+        pos = index - self._art_phase
+        lower = int(np.floor(pos))
+        blend = pos - lower
+        hue = self._blend_hue(hues[lower % n], hues[(lower + 1) % n], blend)
+        color = QtGui.QColor.fromHsv(int(hue) % 360, 165 if bright else 90, 245 if bright else 150)
+        return self._trace_pen(color, 1.0, smooth)
+
+    @staticmethod
+    def _blend_hue(start: float, end: float, amount: float) -> float:
+        delta = (end - start + 540.0) % 360.0 - 180.0
+        return (start + delta * amount) % 360.0
 
     def _fill_calibration_gap(self, block: np.ndarray, i0: int) -> np.ndarray:
         """Library samples are 0 until calibration finishes. Plot the raw signal there."""
@@ -885,6 +1162,7 @@ class EegWindow(QtWidgets.QMainWindow):
         self._applied_cutoff = float(self.cutoff_box.value())
         self.corrected_curve.show()
         self._play_active = True
+        self._sync_art_timer()
         self._set_run_controls(False)
         self.play_button.setEnabled(True)
         self.play_button.setText("Stop")
@@ -913,6 +1191,8 @@ class EegWindow(QtWidgets.QMainWindow):
         step_left = max(left, right - self._rasr_step)
         self._reveal_end = right
         self._play_index += 1
+        if self._artistic:
+            self._art_phase = (self._art_phase + 0.05 / _ART_STEP_S) % self.n_channels
         calibrating = right <= self._cal_end_sample
         self._show_bands(left, right, step_left, calibrating)
         self._follow(right)
@@ -952,6 +1232,7 @@ class EegWindow(QtWidgets.QMainWindow):
     def _stop_playback(self, finished: bool = False) -> None:
         was_playing = self._play_active
         self._play_active = False
+        self._sync_art_timer()
         self._play_when_done = False
         self._play_timer.stop()
         if self._stream is not None:
@@ -1038,6 +1319,7 @@ class EegWindow(QtWidgets.QMainWindow):
             self._aeeg_window.note_source_changed()
 
     def closeEvent(self, event) -> None:
+        self._art_timer.stop()
         if self._spectra_window is not None:
             self._spectra_window.close()
             self._spectra_window = None
