@@ -17,19 +17,19 @@ The spectrum, aEEG, and envelope are NumPy and SciPy based.
 
 The 21 channels, with the calibration window and the corrected signal growing to the left of the cursor.
 
-![Review page during iterative rASR](docs/screenshots/iterative-rasr.png)
+![Review page during iterative rASR](docs/screenshots/iterative-rasr.PNG)
 
 ### Compressed and density spectral arrays
 
 The newest epoch is at the bottom of both plots.
 
-![Compressed spectral array and density spectral array](docs/screenshots/spectra.png)
+![Compressed spectral array and density spectral array](docs/screenshots/spectra.PNG)
 
 ### aEEG and envelope
 
 Semilog aEEG band on top, peak and mean envelope underneath. Time runs left to right.
 
-![aEEG band and amplitude envelope](docs/screenshots/envelope.png)
+![aEEG band and amplitude envelope](docs/screenshots/envelope.PNG)
 
 ## Review page
 
