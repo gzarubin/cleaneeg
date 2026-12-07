@@ -2,7 +2,10 @@
 
 from pathlib import Path
 
-DATA_DIR = Path(r"E:\Neurotech\EEG_21CH_NEW")
+_ROOT = Path(__file__).resolve().parent.parent
+
+# Default session shipped with the project: 21 channels, 500 Hz, 15 minutes.
+DATA_DIR = _ROOT / "eeg_data" / "default_session"
 CORRECTED_DIR = DATA_DIR / "CorrectedEEG"
 SAMPLE_RATE_HZ = 500.0
 
@@ -15,17 +18,14 @@ CHANNEL_ORDER = (
     "O1", "OZ", "O2",
 )
 
-_WRAPPER = Path(r"D:\Androxim\WORK\NEUROTECH\DLL_Filters_Git\filters-sdk\wrappers\python")
-FILTER_DLL = _WRAPPER / "filters_lib" / "libs" / "windows-x64" / "filters.dll"
+_NATIVE = _ROOT / "native"
+FILTER_DLL = _NATIVE / "filters" / "windows-x64" / "filters.dll"
 
 # Coefficient text files for the Filters SDK (create_custom_TFilter_FromFile).
-# HP 0.5 Hz and the notches live in the 500 Hz set.
-# There is no 60 Hz low-pass in that folder; LP_60_500.dat is the same
-# coefficient family (500 Hz sampling) and sits next to it.
-COEFF_DIR = Path(r"D:\Androxim\WORK\NEUROTECH\FILTERS\500Hz")
+COEFF_DIR = _NATIVE / "filters" / "coeffs"
 DISPLAY_FILTERS = (
     ("High-pass 0.5 Hz", COEFF_DIR / "HP05_500.dat"),
-    ("Low-pass 60 Hz", Path(r"D:\Androxim\WORK\NEUROTECH\FILTERS\FiltersVEC\LP_60_500.dat")),
+    ("Low-pass 60 Hz", COEFF_DIR / "LP_60_500.dat"),
     ("Band-stop 50 Hz", COEFF_DIR / "BS4555_500.dat"),
     ("Band-stop 100 Hz", COEFF_DIR / "BS95105_500.dat"),
     ("Band-stop 150 Hz", COEFF_DIR / "BS145155_500.dat"),
@@ -46,9 +46,7 @@ INITIAL_VIEW_S = 8.0
 DISPLAY_POINTS = 8000
 
 # rASR. Calibration is [start, start + duration) seconds of the display-filtered signal.
-RASR_DLL = Path(
-    r"D:\Androxim\WORK\NEUROTECH\DLL_rASR\rasr_lib\src\wrappers\python\rASRLib\rasr\libs\win\rasrlib-x64.dll"
-)
+RASR_DLL = _NATIVE / "rasr" / "rasrlib-x64.dll"
 RASR_CALIBRATION_START_S = 5
 RASR_CALIBRATION_DURATION_S = 20
 RASR_CALIBRATION_MIN_S = 10
